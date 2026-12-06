@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from dataclasses import replace
+from datetime import UTC, datetime
 import logging
 import time
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .api import (
@@ -33,6 +35,22 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# After a track change the amp keeps answering with the previous track's play time for a while
+# (seen on an H400 with Spotify: 128 s into a new track, right after the change). Until it
+# answers with something else, the new track's position counts from the change.
+TRACK_RECHECK = 3  # seconds after a change, read the play time again
+STALE_TOLERANCE_MS = 2000  # a read this close to the old counter still is the old counter
+
+
+def _track(player: dict | None) -> tuple | None:
+    """What identifies the playing track: title, artist and album."""
+    track = (player or {}).get("trackRoles") or {}
+    if not track.get("title"):
+        return None
+    meta = (track.get("mediaData") or {}).get("metaData") or {}
+    return (track.get("title"), meta.get("artist"), meta.get("album"))
+
 
 type HegelConfigEntry = ConfigEntry[HegelCoordinator]
 
@@ -72,6 +90,36 @@ class HegelCoordinator(DataUpdateCoordinator[HegelState]):
         self.radio_favorites: dict[str, str] = {}
         self._favorites_read_at: float | None = None
         self._was_reachable = True
+        # (play time in ms, when it was read, when the track changed) of the previous track's
+        # counter, while the amp may still answer with it.
+        self._stale_play_time: tuple[int, datetime, datetime] | None = None
+
+    def _play_time_from_change(self, state: HegelState) -> None:
+        """Replace a read that continues the previous track's counter with the time since
+        the change; forget that counter once the amp answers with another value."""
+        if self._stale_play_time is None:
+            return
+        if state.play_time_ms is None:
+            return
+        read_at = state.play_time_at or datetime.now(UTC)
+        stale_ms, stale_at, changed_at = self._stale_play_time
+        continued = stale_ms + (read_at - stale_at).total_seconds() * 1000
+        if abs(state.play_time_ms - continued) > STALE_TOLERANCE_MS:
+            self._stale_play_time = None
+            return
+        state.play_time_ms = round((read_at - changed_at).total_seconds() * 1000)
+        state.play_time_at = read_at
+
+    async def _async_recheck_play_time(self, _now: datetime | None = None) -> None:
+        if not self.data or not self.data.is_on:
+            return
+        state = replace(self.data)
+        try:
+            state.apply(PATH_PLAY_TIME, await self.client.get(PATH_PLAY_TIME))
+        except HegelError:
+            return
+        self._play_time_from_change(state)
+        self.async_set_updated_data(state)
 
     async def _async_update_data(self) -> HegelState:
         try:
@@ -91,6 +139,7 @@ class HegelCoordinator(DataUpdateCoordinator[HegelState]):
         if not self._was_reachable:
             _LOGGER.info("%s is responding again", self.device.name)
         self._was_reachable = True
+        self._play_time_from_change(state)
         return state
 
     @callback
@@ -149,6 +198,7 @@ class HegelCoordinator(DataUpdateCoordinator[HegelState]):
                 await self._async_handle_events(events)
 
     async def _async_handle_events(self, events: list[dict]) -> None:
+        previous_track = _track(self.data.player) if self.data else None
         state = replace(self.data) if self.data else HegelState(reachable=True)
         state.reachable = True
         changed_paths: set[str] = set()
@@ -165,6 +215,16 @@ class HegelCoordinator(DataUpdateCoordinator[HegelState]):
                 state.apply(PATH_PLAY_TIME, await self.client.get(PATH_PLAY_TIME))
             except HegelError:
                 state.play_time_ms = None
+            track = _track(state.player)
+            if track is not None and previous_track is not None and track != previous_track:
+                now = datetime.now(UTC)
+                self._stale_play_time = (
+                    (state.play_time_ms, state.play_time_at or now, now)
+                    if state.play_time_ms is not None
+                    else None
+                )
+                state.play_time_ms, state.play_time_at = 0, now
+                async_call_later(self.hass, TRACK_RECHECK, self._async_recheck_play_time)
         if PATH_POWER in changed_paths and state.is_on:
             with contextlib.suppress(HegelError):
                 if not self._sources_fresh:

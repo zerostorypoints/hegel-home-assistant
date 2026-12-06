@@ -30,7 +30,7 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.hegel_streaming.api import HegelConnectionError, HegelError, HegelState
 from custom_components.hegel_streaming.const import CONF_MAX_VOLUME
@@ -298,6 +298,81 @@ async def test_push_events(hass: HomeAssistant, config_entry, client, no_event_l
     )
     await hass.async_block_till_done()
     assert hass.states.get(PLAYER).state == STATE_OFF
+
+
+def next_track(title: str = "Sort of Revolution") -> dict:
+    player = copy.deepcopy(PLAYER_SPOTIFY)
+    player["trackRoles"]["title"] = title
+    return {"path": "player:player/data", "itemType": "update", "itemValue": player}
+
+
+async def test_new_track_starts_at_zero_while_the_amp_reports_the_old_time(
+    hass: HomeAssistant, config_entry, client, no_event_loop, freezer
+) -> None:
+    """Right after a change the amp answers with the previous track's play time."""
+    await setup(hass, config_entry)
+    coordinator = config_entry.runtime_data
+    client.get.return_value = 128_000  # the previous track's counter
+
+    await coordinator._async_handle_events([next_track()])
+    await hass.async_block_till_done()
+    assert hass.states.get(PLAYER).attributes["media_position"] == 0
+
+    # Three seconds on the amp still continues the old counter: the change still counts.
+    freezer.tick(3)
+    client.get.return_value = 131_000
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert hass.states.get(PLAYER).attributes["media_position"] == 3
+
+    # A poll with the same old counter is corrected as well.
+    freezer.tick(27)
+    client.get_state.return_value = playing_state(
+        player=next_track()["itemValue"], play_time_ms=158_000
+    )
+    await refresh(hass, config_entry)
+    assert hass.states.get(PLAYER).attributes["media_position"] == 30
+
+    # Once the amp answers with the new track's time, it is taken as it is.
+    freezer.tick(30)
+    client.get_state.return_value = playing_state(
+        player=next_track()["itemValue"], play_time_ms=61_000
+    )
+    await refresh(hass, config_entry)
+    assert hass.states.get(PLAYER).attributes["media_position"] == 61
+
+
+async def test_new_track_takes_a_fresh_time_from_the_recheck(
+    hass: HomeAssistant, config_entry, client, no_event_loop, freezer
+) -> None:
+    await setup(hass, config_entry)
+    coordinator = config_entry.runtime_data
+    client.get.return_value = 128_000
+    await coordinator._async_handle_events([next_track()])
+    freezer.tick(3)
+    client.get.return_value = 2_500
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert hass.states.get(PLAYER).attributes["media_position"] == 2
+
+
+async def test_pause_keeps_the_amp_time(
+    hass: HomeAssistant, config_entry, client, no_event_loop
+) -> None:
+    """The same track paused or resumed is not a change."""
+    await setup(hass, config_entry)
+    client.get.return_value = 128_000
+    await config_entry.runtime_data._async_handle_events(
+        [
+            {
+                "path": "player:player/data",
+                "itemType": "update",
+                "itemValue": {**playing_state().player, "state": "paused"},
+            }
+        ]
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(PLAYER).attributes["media_position"] == 128
 
 
 FOLK = "airable:https://1.airable.io/id/airable/radio/3318728303536773"
